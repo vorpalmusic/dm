@@ -1,0 +1,264 @@
+#! /usr/bin/env bash
+### scripts/grapher
+### Generate Obsidian markdown notes + wikilinks from selfquery.tsv + hosts.tsv
+### author: J4CKD4W
+
+set -euo pipefail
+
+: "${LIBDIR:?LIBDIR must be exported by dm}"
+: "${BASEDIR:?BASEDIR must be exported by dm}"
+
+. "$LIBDIR/messages"
+
+IN_SELF="${1:-$BASEDIR/selfquery.tsv}"
+IN_HOSTS="${2:-$BASEDIR/hosts.tsv}"
+
+if [ ! -s "$IN_SELF" ]; then
+  fail "grapher: missing/empty: $IN_SELF"
+  exit 2
+fi
+
+if [ ! -s "$IN_HOSTS" ]; then
+  warn "grapher: hosts.tsv missing/empty: $IN_HOSTS (will still generate network skeleton)"
+fi
+
+ROOT="$(readlink -f "$BASEDIR")/obsidian"
+DIR_NET="$ROOT/Networks"
+DIR_HOST="$ROOT/Hosts"
+DIR_IF="$ROOT/Interfaces"
+DIR_GW="$ROOT/Gateways"
+
+mkdir -p "$DIR_NET" "$DIR_HOST" "$DIR_IF" "$DIR_GW"
+
+# --- helpers ---------------------------------------------------------------
+
+# Safe filename: replace / and : with _
+safe_fn() { printf '%s' "$1" | tr '/:' '__'; }
+
+note_net()  { printf "Networks/%s" "$(safe_fn "$1")"; }
+note_host() { printf "Hosts/%s"    "$(safe_fn "$1")"; }
+note_if()   { printf "Interfaces/%s" "$(safe_fn "$1")"; }
+note_gw()   { printf "Gateways/%s" "$(safe_fn "$1")"; }
+
+write_note() {
+  local path="$1"
+  local title="$2"
+  shift 2
+  {
+    printf "# %s\n\n" "$title"
+    cat
+  } >"$path"
+}
+
+# --- collect from selfquery.tsv -------------------------------------------
+
+declare -A nets_class=()      # cidr -> class
+declare -A nets_iface=()      # cidr -> iface (best-effort)
+declare -A via_gw=()          # cidr -> gw
+declare -A via_iface=()       # cidr -> iface
+declare -A gw_class=()        # gw -> class
+declare -A gw_iface=()        # gw -> iface
+declare -A if_class=()        # iface -> class
+declare -A if_addrs=()        # iface -> "ip/pfx ..."
+
+while IFS=$'\t' read -r rec class iface a b; do
+  [ -n "${rec:-}" ] || continue
+  case "$rec" in \#* ) continue ;; esac
+
+  case "$rec" in
+    addr4)
+      # a=ip/pfx
+      if_class["$iface"]="$class"
+      if_addrs["$iface"]+="${a} "
+      ;;
+    net4)
+      # a=cidr
+      nets_class["$a"]="$class"
+      nets_iface["$a"]="$iface"
+      if_class["$iface"]="$class"
+      ;;
+    gw4)
+      # a=gateway ip
+      gw_class["$a"]="$class"
+      gw_iface["$a"]="$iface"
+      if_class["$iface"]="$class"
+      ;;
+    via4)
+      # a=gw, b=dstcidr
+      gw_class["$a"]="$class"
+      gw_iface["$a"]="$iface"
+      via_gw["$b"]="$a"
+      via_iface["$b"]="$iface"
+      nets_class["$b"]="$class"
+      nets_iface["$b"]="$iface"
+      ;;
+  esac
+done <"$IN_SELF"
+
+# --- collect hosts from hosts.tsv ------------------------------------------
+
+declare -A hosts_in_net=()  # cidr -> "ip ..."
+declare -A host_iface=()    # ip -> iface (last seen)
+declare -A host_class=()    # ip -> class (last seen)
+
+if [ -s "$IN_HOSTS" ]; then
+  while IFS=$'\t' read -r ip cidr class iface src; do
+    [ -n "${ip:-}" ] || continue
+    case "$ip" in \#* ) continue ;; esac
+    [ -n "${cidr:-}" ] || continue
+
+    hosts_in_net["$cidr"]+="${ip} "
+    host_iface["$ip"]="$iface"
+    host_class["$ip"]="$class"
+  done <"$IN_HOSTS"
+fi
+
+# --- write Interface notes --------------------------------------------------
+
+header "Writing Obsidian notes:"
+for iface in "${!if_class[@]}"; do
+  fn="$(safe_fn "$iface")"
+  path="$DIR_IF/$fn.md"
+  title="Interface $iface"
+
+  addrs="${if_addrs[$iface]:-}"
+  class="${if_class[$iface]:-unknown}"
+
+  write_note "$path" "$title" <<EOF
+- type: **$class**
+- addresses: ${addrs:-_none_}
+
+## Networks on this interface
+EOF
+
+  # link connected + routed nets that claim this iface
+  {
+    for cidr in "${!nets_iface[@]}"; do
+      [ "${nets_iface[$cidr]}" = "$iface" ] || continue
+      printf -- "- [[%s|%s]]\n" "$(note_net "$cidr")" "$cidr"
+    done
+  } >>"$path"
+done
+
+# --- write Gateway notes ----------------------------------------------------
+
+for gw in "${!gw_class[@]}"; do
+  fn="$(safe_fn "$gw")"
+  path="$DIR_GW/$fn.md"
+  title="Gateway $gw"
+
+  class="${gw_class[$gw]:-unknown}"
+  iface="${gw_iface[$gw]:--}"
+
+  write_note "$path" "$title" <<EOF
+- type: **$class**
+- via interface: [[$(note_if "$iface")|$iface]]
+
+## Routed networks via this gateway
+EOF
+
+  {
+    for cidr in "${!via_gw[@]}"; do
+      [ "${via_gw[$cidr]}" = "$gw" ] || continue
+      printf -- "- [[%s|%s]]\n" "$(note_net "$cidr")" "$cidr"
+    done
+  } >>"$path"
+done
+
+# --- write Network notes ----------------------------------------------------
+
+for cidr in "${!nets_class[@]}"; do
+  fn="$(safe_fn "$cidr")"
+  path="$DIR_NET/$fn.md"
+  title="Network $cidr"
+
+  class="${nets_class[$cidr]:-unknown}"
+  iface="${nets_iface[$cidr]:--}"
+  gw="${via_gw[$cidr]:-}"
+
+  write_note "$path" "$title" <<EOF
+- type: **$class**
+- interface: [[$(note_if "$iface")|$iface]]
+EOF
+
+  if [ -n "$gw" ]; then
+    printf "\n- routed via: [[%s|%s]]\n" "$(note_gw "$gw")" "$gw" >>"$path"
+  else
+    printf "\n- routed via: _connected_\n" >>"$path"
+  fi
+
+  printf "\n## Hosts discovered\n" >>"$path"
+  if [ -n "${hosts_in_net[$cidr]:-}" ]; then
+    for ip in ${hosts_in_net[$cidr]}; do
+      printf -- "- [[%s|%s]]\n" "$(note_host "$ip")" "$ip" >>"$path"
+    done
+  else
+    printf --  "- _none_\n" >>"$path"
+  fi
+done
+
+# --- write Host notes -------------------------------------------------------
+
+# gather all hosts we saw (across nets)
+declare -A all_hosts=()
+for cidr in "${!hosts_in_net[@]}"; do
+  for ip in ${hosts_in_net[$cidr]}; do
+    all_hosts["$ip"]=1
+  done
+done
+
+for ip in "${!all_hosts[@]}"; do
+  fn="$(safe_fn "$ip")"
+  path="$DIR_HOST/$fn.md"
+  title="Host $ip"
+
+  iface="${host_iface[$ip]:--}"
+  class="${host_class[$ip]:-unknown}"
+
+  write_note "$path" "$title" <<EOF
+- type: **$class**
+- interface: [[$(note_if "$iface")|$iface]]
+
+## Member of networks
+EOF
+
+  # link back to all nets containing it
+  for cidr in "${!hosts_in_net[@]}"; do
+    case " ${hosts_in_net[$cidr]} " in
+      *" $ip "*) printf -- "- [[%s|%s]]\n" "$(note_net "$cidr")" "$cidr" ;;
+    esac
+  done >>"$path"
+done
+
+# --- write Index ------------------------------------------------------------
+
+INDEX="$ROOT/Network Map.md"
+{
+  printf "# Network Map\n\n"
+  printf "## Interfaces\n"
+  for iface in "${!if_class[@]}"; do
+    printf -- "- [[%s|%s]]\n" "$(note_if "$iface")" "$iface"
+  done
+
+  printf "\n## Networks\n"
+  for cidr in "${!nets_class[@]}"; do
+    printf -- "- [[%s|%s]]\n" "$(note_net "$cidr")" "$cidr"
+  done
+
+  printf "\n## Gateways\n"
+  for gw in "${!gw_class[@]}"; do
+    printf -- "- [[%s|%s]]\n" "$(note_gw "$gw")" "$gw"
+  done
+
+  printf "\n## Hosts\n"
+  if [ "${#all_hosts[@]}" -gt 0 ]; then
+    for ip in "${!all_hosts[@]}"; do
+      printf -- "- [[%s|%s]]\n" "$(note_host "$ip")" "$ip"
+    done
+  else
+    printf -- "- _none_\n"
+  fi
+} >"$INDEX"
+
+item "$(tab 1)" "obsidian" "wrote notes under: $ROOT"
+item "$(tab 1)" "start" "open: $INDEX"

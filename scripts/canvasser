@@ -1,0 +1,191 @@
+#! /usr/bin/env bash
+### scripts/canvaser
+### Generate a single Obsidian Canvas (.canvas) network diagram from TSVs (robust parsing)
+### author: J4CKD4W
+
+set -euo pipefail
+: "${BASEDIR:?BASEDIR must be exported by dm}"
+
+SELF="${1:-$BASEDIR/selfquery.tsv}"
+HOSTS="${2:-$BASEDIR/hosts.tsv}"
+
+OUTDIR="$(readlink -f "$BASEDIR")/obsidian"
+OUT="$OUTDIR/network-map.canvas"
+
+mkdir -p "$OUTDIR"
+
+if [ ! -s "$SELF" ]; then
+  echo "[!] canvaser: missing/empty: $SELF" >&2
+  exit 2
+fi
+
+python3 - "$SELF" "$HOSTS" "$OUT" <<'PY'
+import sys, json, ipaddress, pathlib, re
+
+self_path = pathlib.Path(sys.argv[1])
+hosts_path = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[3])
+
+CIDR_RE = re.compile(r'(\d{1,3}(?:\.\d{1,3}){3}/\d{1,2})')
+IP_RE   = re.compile(r'(\d{1,3}(?:\.\d{1,3}){3})')
+
+def pick_cidr(s: str) -> str:
+    m = CIDR_RE.search(s or "")
+    return m.group(1) if m else ""
+
+def pick_ip(s: str) -> str:
+    m = IP_RE.search(s or "")
+    return m.group(1) if m else ""
+
+def read_tsv(path):
+    rows = []
+    if not path.exists() or path.stat().st_size == 0:
+        return rows
+    for line in path.read_text(errors="ignore").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        rows.append(line.split("\t"))
+    return rows
+
+self_rows = read_tsv(self_path)
+hosts_rows = read_tsv(hosts_path) if hosts_path.exists() else []
+
+interfaces = {}   # iface -> class
+nets = {}         # cidr -> {class, iface, kind}
+gws = {}          # gwip -> {class, iface, default}
+via = []          # (dstcidr, gwip, iface, class)
+
+for parts in self_rows:
+    rec = parts[0] if len(parts) > 0 else ""
+    cls = parts[1] if len(parts) > 1 else "unknown"
+    iface = parts[2] if len(parts) > 2 else "-"
+    a = parts[3] if len(parts) > 3 else ""
+    b = parts[4] if len(parts) > 4 else ""
+
+    if rec == "addr4":
+        interfaces[iface] = cls
+
+    elif rec == "net4":
+        cidr = pick_cidr(a)
+        if not cidr:
+            continue
+        interfaces[iface] = cls
+        nets[cidr] = {"class": cls, "iface": iface, "kind": "connected"}
+
+    elif rec == "gw4":
+        gwip = pick_ip(a)
+        if not gwip:
+            continue
+        interfaces[iface] = cls
+        gws[gwip] = {"class": cls, "iface": iface, "default": True}
+
+    elif rec == "via4":
+        gwip = pick_ip(a)
+        dst  = pick_cidr(b)
+        if not gwip or not dst:
+            continue
+        interfaces[iface] = cls
+        gws.setdefault(gwip, {"class": cls, "iface": iface, "default": False})
+        nets.setdefault(dst, {"class": cls, "iface": iface, "kind": "routed"})
+        via.append((dst, gwip, iface, cls))
+
+hosts_in_net = {}
+for parts in hosts_rows:
+    if len(parts) < 2:
+        continue
+    ip = pick_ip(parts[0].strip())
+    cidr = pick_cidr(parts[1].strip())
+    if not ip or not cidr:
+        continue
+    hosts_in_net.setdefault(cidr, set()).add(ip)
+
+def nid(prefix, key): return f"{prefix}:{key}"
+
+nodes = []
+edges = []
+
+def add_text_node(node_id, text, x, y, w=260, h=90):
+    nodes.append({"id": node_id, "type": "text", "text": text, "x": x, "y": y, "width": w, "height": h})
+
+def add_edge(from_id, to_id, label=None):
+    e = {"id": f"e:{from_id}->{to_id}", "fromNode": from_id, "toNode": to_id}
+    if label: e["label"] = label
+    edges.append(e)
+
+X_IF, X_NET, X_GW, X_HOST = 0, 420, 840, 1260
+Y_STEP = 140
+
+iface_list = sorted([i for i in interfaces.keys() if i and i != "-"])
+y = 0
+for iface in iface_list:
+    cls = interfaces.get(iface, "unknown")
+    add_text_node(nid("if", iface), f"Interface\n{iface}\n({cls})", X_IF, y, w=260, h=100)
+    y += Y_STEP
+
+def net_sort_key(c):
+    try:
+        n = ipaddress.ip_network(c, strict=False)
+        return (n.version, int(n.network_address), n.prefixlen)
+    except Exception:
+        return (9, 0, 99)
+
+net_list = sorted(nets.keys(), key=net_sort_key)
+net_y = {}
+y = 0
+for cidr in net_list:
+    meta = nets[cidr]
+    net_y[cidr] = y
+    add_text_node(nid("net", cidr),
+                  f"Network\n{cidr}\n({meta.get('kind','?')}/{meta.get('class','?')} via {meta.get('iface','-')})",
+                  X_NET, y, w=360, h=110)
+    iface = meta.get("iface", "-")
+    if iface in interfaces:
+        add_edge(nid("if", iface), nid("net", cidr))
+    y += Y_STEP
+
+gw_list = sorted(gws.keys(), key=lambda ip: int(ipaddress.ip_address(ip)))
+y = 0
+for gw in gw_list:
+    meta = gws[gw]
+    tag = "default" if meta.get("default") else "gw"
+    add_text_node(nid("gw", gw),
+                  f"Gateway\n{gw}\n({meta.get('class','?')} via {meta.get('iface','-')}, {tag})",
+                  X_GW, y, w=320, h=110)
+    iface = meta.get("iface", "-")
+    if iface in interfaces:
+        add_edge(nid("if", iface), nid("gw", gw))
+    y += Y_STEP
+
+for dstcidr, gw, iface, cls in via:
+    add_edge(nid("gw", gw), nid("net", dstcidr), label="routes")
+
+# net -> gw if gw IP is inside connected net on same iface
+for cidr in net_list:
+    if nets[cidr].get("kind") != "connected":
+        continue
+    try:
+        n = ipaddress.ip_network(cidr, strict=False)
+    except Exception:
+        continue
+    for gw, gmeta in gws.items():
+        if gmeta.get("iface") != nets[cidr].get("iface"):
+            continue
+        try:
+            if ipaddress.ip_address(gw) in n:
+                add_edge(nid("net", cidr), nid("gw", gw), label="gw-in-net")
+        except Exception:
+            pass
+
+for cidr in net_list:
+    ips = sorted(hosts_in_net.get(cidr, set()), key=lambda ip: int(ipaddress.ip_address(ip)))
+    if not ips:
+        continue
+    hy = net_y.get(cidr, 0)
+    for ip in ips:
+        add_text_node(nid("host", ip), f"Host\n{ip}", X_HOST, hy, w=240, h=90)
+        add_edge(nid("net", cidr), nid("host", ip), label="contains")
+        hy += 110
+
+out_path.write_text(json.dumps({"nodes": nodes, "edges": edges}, indent=2), encoding="utf-8")
+print(f"[*] wrote: {out_path} (nodes={len(nodes)} edges={len(edges)})")
+PY

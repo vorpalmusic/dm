@@ -1,0 +1,246 @@
+#! /usr/bin/env bash
+### scripts/gatequery
+### phase 1a: query discovered gateways from selfquery.tsv (no scanning / no service mapping)
+### input: $BASEDIR/selfquery.tsv (or path as $1)
+### output: pretty summary to stdout + $BASEDIR/gatequery.tsv for machines
+### author: J4CKD4W
+
+. "$LIBDIR/messages"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+IN="${1:-$BASEDIR/selfquery.tsv}"
+OUT="$BASEDIR/gatequery.tsv"
+
+if [ ! -s "$IN" ]; then
+  warn "gatequery: missing/empty TSV input: $IN"
+  exit 0
+fi
+
+: >"$OUT"
+printf '# rec\tclass\tiface\ta\tb\tc\td\n' >>"$OUT"
+emit_out() {
+  # rec class iface a b c d
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" >>"$OUT"
+}
+
+# Pick representative host in CIDR: network+1, avoid gw
+cidr_pick_host() {
+  local cidr="${1:-}" gw="${2:-}"
+  if ! have python3; then
+    return 1
+  fi
+  python3 - <<'PY' "$cidr" "$gw" 2>/dev/null || true
+import ipaddress, sys
+cidr=sys.argv[1]
+gw=sys.argv[2] if len(sys.argv)>2 else ""
+try:
+    net=ipaddress.ip_network(cidr, strict=False)
+    hosts=list(net.hosts())
+    if not hosts: sys.exit(1)
+    pick=hosts[0]
+    if gw:
+        try:
+            gwip=ipaddress.ip_address(gw)
+            if pick == gwip and len(hosts)>1:
+                pick=hosts[1]
+        except: pass
+    print(pick)
+except:
+    sys.exit(1)
+PY
+}
+
+tracepath_probe() {
+  local dst="${1:-}"
+  if ! have tracepath; then
+    echo "firsthop=- hops=- status=no-tracepath"
+    return 0
+  fi
+
+  local out firsthop hops status
+  out="$(tracepath -n -m 6 -q 1 "$dst" 2>/dev/null || true)"
+
+  firsthop="$(printf '%s\n' "$out" | awk '
+    $1 ~ /^[0-9]+:$/ {
+      for(i=2;i<=NF;i++){
+        if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/){ print $i; exit }
+      }
+    }
+  ')"
+  [ -z "$firsthop" ] && firsthop="-"
+
+  hops="$(printf '%s\n' "$out" | awk '
+    $0 ~ /reached/ && $1 ~ /^[0-9]+:$/ { gsub(":","",$1); print $1; found=1; exit }
+    $1 ~ /^[0-9]+:$/ { last=$1; gsub(":","",last) }
+    END { if(!found && last!="") print last }
+  ')"
+  [ -z "$hops" ] && hops="-"
+
+  if printf '%s\n' "$out" | grep -qi 'reached'; then
+    status="reached"
+  elif printf '%s\n' "$out" | grep -qi 'no reply'; then
+    status="no-reply"
+  else
+    status="unknown"
+  fi
+
+  echo "firsthop=$firsthop hops=$hops status=$status"
+}
+
+# helpers for scan plan (count IPs in CIDR) using python
+cidr_size() {
+  local cidr="${1:-}"
+  if ! have python3; then
+    echo "0"
+    return 0
+  fi
+  python3 - <<'PY' "$cidr" 2>/dev/null || true
+import ipaddress, sys
+try:
+    net=ipaddress.ip_network(sys.argv[1], strict=False)
+    print(net.num_addresses)
+except:
+    print(0)
+PY
+}
+
+declare -A gw_iface=() gw_class=() gw_default=() routes_by_gw=()
+declare -A nets_by_iface=()  # iface -> "cidr ..."
+
+# Read selfquery.tsv
+while IFS=$'\t' read -r rec class iface a b; do
+  [ -n "${rec:-}" ] || continue
+  case "$rec" in \#* ) continue ;; esac
+
+  case "$rec" in
+    gw4)
+      [ -n "${a:-}" ] && [ -n "${iface:-}" ] || continue
+      gw_iface["$a"]="$iface"
+      gw_class["$a"]="$class"
+      gw_default["$a"]=1
+      ;;
+    via4)
+      [ -n "${a:-}" ] && [ -n "${b:-}" ] && [ -n "${iface:-}" ] || continue
+      gw_iface["$a"]="$iface"
+      gw_class["$a"]="$class"
+      routes_by_gw["$a"]+="${b}|${iface} "
+      ;;
+    net4)
+      [ -n "${a:-}" ] && [ -n "${iface:-}" ] || continue
+      nets_by_iface["$iface"]+="${a} "
+      ;;
+  esac
+done <"$IN"
+
+if [ "${#gw_iface[@]}" -eq 0 ] && [ "${#nets_by_iface[@]}" -eq 0 ]; then
+  warn "gatequery: no usable data found in TSV: $IN"
+  exit 0
+fi
+
+# ---- pretty + gw4q ----------------------------------------------------------
+if [ "${#gw_iface[@]}" -gt 0 ]; then
+  header "Gateways validated:"
+  for gw in "${!gw_iface[@]}"; do
+    iface="${gw_iface[$gw]}"
+    class="${gw_class[$gw]:-unknown}"
+    isdef="${gw_default[$gw]:-0}"
+
+    neigh_line="$(ip neigh show "$gw" dev "$iface" 2>/dev/null | head -n1 || true)"
+    mac="$(printf '%s\n' "$neigh_line" | awk '{for(i=1;i<=NF;i++) if($i=="lladdr"){print $(i+1); exit}}')"
+    nstate="$(printf '%s\n' "$neigh_line" | awk '{print $NF}')"
+    [ -z "$mac" ] && mac="-"
+    [ -z "$nstate" ] && nstate="-"
+
+    ping_ok="no"
+    if have ping; then
+      if ping -n -c 1 -W 1 -I "$iface" "$gw" >/dev/null 2>&1; then
+        ping_ok="yes"
+      fi
+    fi
+
+    arping_ok="-"
+    if have arping; then
+      case "$iface" in tun*|tap*|wg* ) arping_ok="-" ;;
+        * )
+          if arping -c 1 -w 1 -I "$iface" "$gw" >/dev/null 2>&1; then arping_ok="yes"; else arping_ok="no"; fi
+          ;;
+      esac
+    fi
+
+    item "$(tab 1)" "gw4-$class" "$gw via $iface (default=$isdef ping=$ping_ok neigh=$nstate mac=$mac)"
+    emit_out "gw4q" "$class" "$iface" "$gw" "$isdef" "$ping_ok" "$mac:$nstate"
+  done
+fi
+
+# ---- pretty + route4q --------------------------------------------------------
+if [ "${#routes_by_gw[@]}" -gt 0 ]; then
+  header "Routed networks (via gateways):"
+  for gw in "${!routes_by_gw[@]}"; do
+    iface="${gw_iface[$gw]}"
+    class="${gw_class[$gw]:-unknown}"
+    routes="${routes_by_gw[$gw]}"
+
+    for itempair in $routes; do
+      cidr="${itempair%|*}"
+
+      dst="$(cidr_pick_host "$cidr" "$gw" || true)"
+      if [ -z "${dst:-}" ]; then
+        item "$(tab 1)" "route4-$class" "$cidr via $gw ($iface) (probe=unavailable)"
+        emit_out "route4q" "$class" "$iface" "$gw" "$cidr" "-" "probe=unavailable"
+        continue
+      fi
+
+      tp="$(tracepath_probe "$dst")"
+      firsthop="${tp#firsthop=}"; firsthop="${firsthop%% *}"
+      hops="${tp#*hops=}"; hops="${hops%% *}"
+      status="${tp#*status=}"; status="${status%% *}"
+
+      state="unknown"
+      if [ "$firsthop" = "$gw" ]; then
+        state="confirmed"
+      elif [ "$status" = "no-reply" ]; then
+        state="silent"
+      fi
+
+      item "$(tab 1)" "route4-$class" "$cidr via $gw ($iface) (probe=$dst firsthop=$firsthop hops=$hops status=$status state=$state)"
+      emit_out "route4q" "$class" "$iface" "$gw" "$cidr" "$dst" "firsthop=$firsthop,hops=$hops,status=$status,state=$state"
+    done
+  done
+fi
+
+# ---- scan plan records: scan4 ------------------------------------------------
+# 1) scan all connected nets (net4 from selfquery.tsv)
+# 2) scan routed nets if "reasonable" size; else mark no with why=huge
+#    (masscanner will enforce the same guard)
+
+# Connected networks
+for iface in "${!nets_by_iface[@]}"; do
+  for cidr in ${nets_by_iface[$iface]}; do
+    # best guess class based on iface name
+    class="lan"
+    case "$iface" in tun*|tap*|wg*|tailscale*|utun*|ppp* ) class="vpn" ;; esac
+    size="$(cidr_size "$cidr")"
+    emit_out "scan4" "$class" "$iface" "$cidr" "-" "do=yes" "size=$size,why=connected"
+  done
+done
+
+# Routed networks (via routes_by_gw)
+for gw in "${!routes_by_gw[@]}"; do
+  iface="${gw_iface[$gw]}"
+  class="${gw_class[$gw]:-unknown}"
+  routes="${routes_by_gw[$gw]}"
+  for itempair in $routes; do
+    cidr="${itempair%|*}"
+    size="$(cidr_size "$cidr")"
+    # default guard: > 8192 addresses => no (bigger than /19)
+    do="yes"
+    why="routed"
+    if [ "${size:-0}" -gt 8192 ]; then
+      do="no"
+      why="huge"
+    fi
+    emit_out "scan4" "$class" "$iface" "$cidr" "$gw" "do=$do" "size=$size,why=$why"
+  done
+done

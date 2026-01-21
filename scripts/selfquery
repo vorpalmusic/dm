@@ -1,0 +1,71 @@
+#! /usr/bin/env bash
+### scripts/selfquery
+### phase 0 of network enumeration, examining our self-contained information
+### author: J4CKD4W
+
+set -euo pipefail
+
+: "${LIBDIR:?LIBDIR must be exported by dm}"
+: "${BASEDIR:?BASEDIR must be exported by dm}"
+
+. "$LIBDIR/messages"
+
+ifaceclass() {
+  case "$1" in
+    tun*|tap*|wg*|tailscale*|utun*|ppp*) echo "vpn" ;;
+    *)                                  echo "lan" ;;
+  esac
+}
+
+# ---- TSV output -------------------------------------------------------------
+TSV="$BASEDIR/selfquery.tsv"
+: >"$TSV"
+printf '# rec\tclass\tiface\ta\tb\n' >>"$TSV"
+
+emit_tsv() {
+  local rec="${1:-}" class="${2:-}" iface="${3:-}" a="${4:-}" b="${5:-}"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$rec" "$class" "$iface" "$a" "$b" >>"$TSV"
+}
+
+# --- default gateway (IPv4) ---
+GW4=""
+GW4IFACE=""
+
+if read -r GW4 GW4IFACE < <(ip -4 route show default 2>/dev/null | head -n1 | awk '{print $3, $5}'); then :; fi
+
+if [ -n "${GW4:-}" ] && [ -n "${GW4IFACE:-}" ]; then
+  gwclass="$(ifaceclass "$GW4IFACE")"
+  emit_tsv "gw4" "$gwclass" "$GW4IFACE" "$GW4" ""
+else
+  warn "No IPv4 default gateway found."
+fi
+
+# --- addresses (IPv4) ---
+info "${PURPLE}My own interfaces: ${END}"
+ip -4 -o addr show scope global 2>/dev/null | awk '{print $2, $4}' | while read -r iface addr; do
+  [ -n "${iface:-}" ] || continue
+  class="$(ifaceclass "$iface")"
+  item "$(tab 1)" "addr4-$class" "$iface $addr"
+  emit_tsv "addr4" "$class" "$iface" "$addr" ""
+done
+
+# --- connected networks (IPv4, on-link) ---
+header "Connected networks discovered: "
+ip -4 route show scope link 2>/dev/null | awk '{print $3, $1}' | while read -r iface net; do
+  [ -n "${iface:-}" ] || continue
+  class="$(ifaceclass "$iface")"
+  item "$(tab 1)" "net4-$class" "$iface $net"
+  emit_tsv "net4" "$class" "$iface" "$net" ""
+done
+
+# --- route gateways (IPv4 next-hops; excludes default) ---
+VIA_COUNT="$(ip -4 route 2>/dev/null | awk '$1!="default" && $2=="via" {c++} END{print c+0}')"
+if [ "${VIA_COUNT}" -gt 0 ]; then
+  header "Route gateways discovered: "
+  ip -4 route 2>/dev/null | awk '$1!="default" && $2=="via" {print $5, $3, "-> " $1}' | while read -r iface gw dst; do
+    [ -n "${iface:-}" ] || continue
+    class="$(ifaceclass "$iface")"
+    item "$(tab 1)" "via4-$class" "$iface $gw $dst"
+    emit_tsv "via4" "$class" "$iface" "$gw" "$dst"
+  done
+fi

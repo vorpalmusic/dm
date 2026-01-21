@@ -1,0 +1,194 @@
+#! /usr/bin/env bash
+### scripts/nmapper
+### Rapid host discovery to fill in our network diagrams
+### author: J4CKD4W
+
+. "$LIBDIR/messages"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+IN="${1:-$BASEDIR/selfquery.tsv}"
+
+FORCE=0
+CONNECTED_ONLY=0
+MAX_ADDR="${MAX_ADDR:-8192}"     # default safety limit (~ /19). /16 = 65536, skipped unless --force
+NMAP_TIMING="${NMAP_TIMING:-T4}" # reasonable fast
+DISC_TCP="${DISC_TCP:-22,80,443,445,3389}"  # used for non-ARP discovery pings
+
+usage() {
+  cat <<EOF
+usage: nmapper [--force] [--connected-only] [selfquery.tsv]
+
+env overrides:
+  MAX_ADDR    (default: $MAX_ADDR)  # skip CIDRs larger than this unless --force
+  NMAP_TIMING (default: $NMAP_TIMING)
+  DISC_TCP    (default: $DISC_TCP)  # tcp ping ports for non-LAN discovery
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1; shift ;;
+    --connected-only) CONNECTED_ONLY=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) IN="$1"; shift ;;
+  esac
+done
+
+if [ ! -s "$IN" ]; then
+  fail "nmapper: missing/empty input TSV: $IN"
+  exit 2
+fi
+
+if ! have nmap; then
+  fail "nmapper: nmap not found in PATH"
+  exit 2
+fi
+
+# absolute output dir (avoid sudo-relative-path traps)
+OUTDIR="$(readlink -f "$BASEDIR")/nmap"
+mkdir -p "$OUTDIR"
+
+HOSTS_TSV="$(readlink -f "$BASEDIR")/hosts.tsv"
+: >"$HOSTS_TSV"
+printf "# ip\tcidr\tclass\tiface\tsource\n" >>"$HOSTS_TSV"
+
+# python helper to count addresses in CIDR (robust)
+cidr_size() {
+  local cidr="${1:-}"
+  if ! have python3; then
+    echo "0"
+    return 0
+  fi
+  python3 - <<'PY' "$cidr" 2>/dev/null || true
+import ipaddress, sys
+try:
+  n = ipaddress.ip_network(sys.argv[1], strict=False).num_addresses
+  print(n)
+except:
+  print(0)
+PY
+}
+
+# sanitize CIDR into filename
+cidr_to_fn() { printf '%s' "$1" | tr '/:' '__'; }
+
+# extract "Up" hosts from gnmap into hosts.tsv
+# gnmap line: "Host: 10.0.2.2 ()  Status: Up"
+extract_up() {
+  local gnmap="$1" cidr="$2" class="$3" iface="$4"
+
+  awk -v cidr="$cidr" -v class="$class" -v iface="$iface" -v src="$gnmap" '
+    $1=="Host:" {
+      ip=$2
+      up=0
+      for(i=1;i<=NF;i++) if($i=="Up") up=1
+
+      # portable IPv4 regex (no +)
+      if(up==1 && ip ~ /^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$/){
+        printf "%s\t%s\t%s\t%s\t%s\n", ip, cidr, class, iface, src
+      }
+    }
+  ' "$gnmap" >>"$HOSTS_TSV"
+}
+
+# Build scan plan from TSV
+# - net4: connected networks (cidr in column a)
+# - via4: routed networks (dst cidr in column b)
+declare -a PLAN=()
+
+while IFS=$'\t' read -r rec class iface a b; do
+  [ -n "${rec:-}" ] || continue
+  case "$rec" in \#* ) continue ;; esac
+
+  case "$rec" in
+    net4)
+      # net4 <class> <iface> <cidr>
+      [ -n "${a:-}" ] || continue
+      PLAN+=( "$class|$iface|$a|connected" )
+      ;;
+    via4)
+      # via4 <class> <iface> <gw> <dstcidr>
+      if [ "$CONNECTED_ONLY" -eq 1 ]; then
+        continue
+      fi
+      [ -n "${b:-}" ] || continue
+      PLAN+=( "$class|$iface|$b|routed" )
+      ;;
+  esac
+done <"$IN"
+
+if [ "${#PLAN[@]}" -eq 0 ]; then
+  warn "nmapper: no networks found in TSV to scan: $IN"
+  exit 0
+fi
+
+header "Host discovery plan (nmap -sn):"
+item "$(tab 1)" "input" "$(readlink -f "$IN")"
+item "$(tab 1)" "out" "$OUTDIR/"
+item "$(tab 1)" "safety" "MAX_ADDR=$MAX_ADDR (use --force to override)"
+item "$(tab 1)" "tcp-ping" "$DISC_TCP"
+item "$(tab 1)" "timing" "-$NMAP_TIMING"
+
+# dedupe CIDRs in plan (same cidr can appear multiple times)
+declare -A seen=()
+
+for entry in "${PLAN[@]}"; do
+  class="${entry%%|*}"; rest="${entry#*|}"
+  iface="${rest%%|*}"; rest="${rest#*|}"
+  cidr="${rest%%|*}"; rest="${rest#*|}"
+  origin="$rest"
+
+  key="$cidr"
+  if [ -n "${seen[$key]:-}" ]; then
+    continue
+  fi
+  seen["$key"]=1
+
+  size="$(cidr_size "$cidr")"
+  if [ "${size:-0}" -le 0 ]; then
+    item "$(tab 1)" "skip" "$cidr (invalid)"
+    continue
+  fi
+
+  if [ "${size:-0}" -gt "$MAX_ADDR" ] && [ "$FORCE" -ne 1 ]; then
+    item "$(tab 1)" "skip" "$cidr (too large: $size addrs; use --force)"
+    continue
+  fi
+
+  fn="$(cidr_to_fn "$cidr")"
+  gnmap="$OUTDIR/${iface}_${fn}.gnmap"
+
+  # Decide discovery method:
+  # - LAN: ARP scan is fastest and most accurate on-link, but requires sudo
+  # - VPN/routed: use ICMP + TCP ping ports
+  if [ "$class" = "lan" ]; then
+    item "$(tab 1)" "scan" "$cidr via $iface (ARP, $origin, $size addrs)"
+    sudo nmap -sn -n -PR "-$NMAP_TIMING" \
+      --min-rate 300 \
+      -e "$iface" \
+      "$cidr" \
+      -oG "$gnmap" >/dev/null 2>&1 || true
+  else
+    item "$(tab 1)" "scan" "$cidr via $iface (ICMP+TCP, $origin, $size addrs)"
+    # Use both ICMP and TCP SYN ping beacons; sudo improves raw ping accuracy.
+    sudo nmap -sn -n "-$NMAP_TIMING" \
+      -PE -PP -PM \
+      -PS"$DISC_TCP" \
+      -e "$iface" \
+      "$cidr" \
+      -oG "$gnmap" >/dev/null 2>&1 || true
+  fi
+
+  extract_up "$gnmap" "$cidr" "$class" "$iface"
+done
+
+tmp="$(mktemp)"
+{ head -n1 "$HOSTS_TSV"; tail -n +2 "$HOSTS_TSV" | awk -F'\t' '!seen[$1 FS $2 FS $4]++'; } >"$tmp"
+mv "$tmp" "$HOSTS_TSV"
+
+# Summary
+header "Host inventory:"
+count="$(awk 'BEGIN{c=0} $1!="#" && NF{c++} END{print c+0}' "$HOSTS_TSV")"
+item "$(tab 1)" "up-hosts" "$count saved: $HOSTS_TSV"
+item "$(tab 1)" "logs" "gnmap logs in: $OUTDIR/"

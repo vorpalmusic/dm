@@ -1,0 +1,11 @@
+## pathfinder: important path variables to include in all relevant scripts
+## lib/pathfinder
+## author: J4CKD4W
+
+### First, discover the dm directory as ROOTDIR
+ROOTDIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+
+### Resolve helper directories relative to this script; works via symlink
+LIBDIR="$ROOTDIR/lib/"
+MODDIR="$ROOTDIR/modules/"
+SCRIPTDIR="$ROOTDIR/scripts/"
